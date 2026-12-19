@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 from urllib.parse import quote_plus
 import logging
 import math
@@ -27,8 +28,9 @@ from aiogram.types import (
 )
 
 from app.config import Settings, get_settings
+from app.classifier import CATEGORIES, normalize_category
 from app.crawler import extract_username
-from app.db import Database
+from app.db import CHANNEL_LIST_FILTERS, Channel, Database
 from app.search import TYPE_ICONS, MeiliClient, SearchError
 
 log = logging.getLogger("bot")
@@ -36,6 +38,7 @@ log = logging.getLogger("bot")
 TABS: list[tuple[str, str]] = [("all", "全部"), ("channel", "频道"), ("file", "文件"), ("video", "视频"), ("link", "链接")]
 TAB_KEYS = {k for k, _ in TABS}
 MAX_QUERY_LEN = 100
+CHANNELS_PAGE_SIZE = 10
 
 HELP_TEXT = """<b>🔎 个人 TG 搜索机器人</b>（仅你可用，无广告）
 
@@ -43,6 +46,7 @@ HELP_TEXT = """<b>🔎 个人 TG 搜索机器人</b>（仅你可用，无广告�
 
 <b>管理命令</b>
 /add &lt;@频道 或 t.me 链接&gt; [权重] — 添加种子频道并优先抓取，可一次多个
+/add &lt;@频道&gt; &lt;分类&gt; — 添加频道并手动指定分类
 /boost &lt;@频道&gt; &lt;权重&gt; — 调整频道权重（默认 1.0，越大越靠前）
 /ban &lt;关键词&gt; 或 /ban re:&lt;正则&gt; — 加入广告屏蔽词
 /unban &lt;关键词&gt; — 移除屏蔽词
@@ -50,6 +54,8 @@ HELP_TEXT = """<b>🔎 个人 TG 搜索机器人</b>（仅你可用，无广告�
 /ban_channel &lt;@频道&gt; — 屏蔽吵闹频道并删除其已索引消息
 /unban_channel &lt;@频道&gt; — 解除频道屏蔽
 /stats — 查看索引频道数、消息数、队列状态
+/channels [已抓取|排队中|已拉黑|全部] [分类] [关键词] — 查看已收录与排队中的频道（可按分类筛选、翻页）
+/tag &lt;@频道&gt; &lt;分类&gt; — 手动设置频道分类（技术/新闻/资源/成人/其他 或自定义名称）
 /help — 显示本帮助
 
 结果下方按钮：类型筛选 · 翻页 · 🌐 全网补搜"""
@@ -224,6 +230,210 @@ def build_keyboard(sid: str, page: int, pages: int, tab: str) -> InlineKeyboardM
     return InlineKeyboardMarkup(inline_keyboard=[row1, row2, row3])
 
 
+
+# ------------------------------------------------------------------ /channels
+
+CHANNEL_TABS: list[tuple[str, str]] = [("crawled", "已抓取"), ("queued", "排队中"), ("banned", "已拉黑"), ("all", "全部")]
+CHANNEL_TAB_KEYS = {k for k, _ in CHANNEL_TABS}
+CHANNEL_MODE_ALIASES: dict[str, str] = {
+    "crawled": "crawled", "已抓取": "crawled", "已抓": "crawled",
+    "queued": "queued", "queue": "queued", "待抓": "queued", "待抓取": "queued", "排队": "queued", "排队中": "queued",
+    "banned": "banned", "ban": "banned", "拉黑": "banned", "已拉黑": "banned", "屏蔽": "banned",
+    "all": "all", "全部": "all",
+}
+SOURCE_LABELS = {"seed": "种子", "snowball": "雪球", "web": "全网"}
+STATUS_LABELS = {"active": "正常", "private": "无预览", "banned": "已拉黑", "error": "异常"}
+CHANNEL_STATE_PREFIX = "channels:"
+ALL_CATEGORIES = "*"  # category code/value meaning "no category filter"
+CATEGORY_CODES = {ALL_CATEGORIES: ALL_CATEGORIES, "技术": "t", "新闻": "n", "资源": "r", "成人": "x", "其他": "o"}
+CODE_CATEGORIES = {v: k for k, v in CATEGORY_CODES.items()}
+CUSTOM_CATEGORY_PREFIX = "c"  # custom categories travel as "c<hex utf-8>"
+MAX_CUSTOM_CATEGORY_BYTES = 20
+
+
+def category_code(category: str) -> str:
+    category = category or ALL_CATEGORIES
+    if category in CATEGORY_CODES:
+        return CATEGORY_CODES[category]
+    raw = category.encode()
+    if len(raw) > MAX_CUSTOM_CATEGORY_BYTES:
+        raw = category[:8].encode()
+    return CUSTOM_CATEGORY_PREFIX + raw.hex()
+
+
+def category_from_code(code: str) -> str:
+    if code in CODE_CATEGORIES:
+        return CODE_CATEGORIES[code]
+    if code.startswith(CUSTOM_CATEGORY_PREFIX) and len(code) > 1:
+        try:
+            return bytes.fromhex(code[1:]).decode() or ALL_CATEGORIES
+        except (ValueError, UnicodeDecodeError):
+            return ALL_CATEGORIES
+    return ALL_CATEGORIES
+
+
+def parse_channels_args(args: str | None) -> tuple[str, str, str]:
+    """Parse '/channels [mode] [category] [keyword]' -> (mode, category, keyword). Defaults: crawled, all categories."""
+    tokens = (args or "").split()
+    mode = "crawled"
+    if tokens and tokens[0].lower() in CHANNEL_MODE_ALIASES:
+        mode = CHANNEL_MODE_ALIASES[tokens.pop(0).lower()]
+    category = ALL_CATEGORIES
+    if tokens and tokens[0].lstrip("#") in CATEGORIES:
+        category = tokens.pop(0).lstrip("#")
+    keyword = " ".join(tokens).strip().lstrip("@")[:MAX_QUERY_LEN]
+    return mode, category, keyword
+
+
+def channel_category(ch: Channel) -> str:
+    return ch.category or "其他"
+
+
+def format_channel_line(index: int, ch: Channel, mode: str) -> str:
+    parts = [
+        f'{index}. <a href="https://t.me/{esc(ch.username)}">@{esc(ch.username)}</a>',
+        f"[{esc(channel_category(ch))}]",
+    ]
+    title = truncate(ch.title, 24)
+    if title and title.lower() != ch.username.lower():
+        parts.append(esc(title))
+    meta = []
+    if ch.msg_count:
+        meta.append(f"{ch.msg_count} 条")
+    if ch.subscribers:
+        meta.append(f"{format_count(int(ch.subscribers))} 订阅")
+    meta.append(SOURCE_LABELS.get(ch.source, esc(ch.source)))
+    if mode in ("all", "banned") and ch.status != "active":
+        meta.append(STATUS_LABELS.get(ch.status, esc(ch.status)))
+    elif mode == "all":
+        meta.append("已抓取" if ch.msg_count else "排队中")
+    if ch.category_manual:
+        meta.append("手动分类")
+    return " ".join(parts) + "\n    <i>" + " · ".join(meta) + "</i>"
+
+
+def format_channels(
+    channels: list[Channel],
+    total: int,
+    page: int,
+    pages: int,
+    mode: str,
+    category: str = ALL_CATEGORIES,
+    keyword: str = "",
+) -> str:
+    label = dict(CHANNEL_TABS).get(mode, "已抓取")
+    cat_label = "全部分类" if category == ALL_CATEGORIES else category
+    header = f"📡 <b>频道列表 · {label} · {esc(cat_label)}</b> · 共 <b>{total}</b> 个 · 第 {page}/{pages} 页"
+    if keyword:
+        header += f"\n🔍 筛选：<code>{esc(keyword)}</code>"
+    if not channels:
+        return header + "\n\n（这里暂时没有频道）"
+    start = (page - 1) * CHANNELS_PAGE_SIZE
+    lines = [format_channel_line(start + i + 1, ch, mode) for i, ch in enumerate(channels)]
+    return (header + "\n\n" + "\n".join(lines))[:4096]
+
+
+def encode_channels_cb(mode: str, category: str, page: int, sid: str = "") -> str:
+    data = f"ch:{mode}:{category_code(category)}:{page}" + (f":{sid}" if sid else "")
+    if len(data.encode()) > 64:
+        raise ValueError("callback data too long")
+    return data
+
+
+def decode_channels_cb(data: str) -> tuple[str, str, int, str] | None:
+    """Decode 'ch:<mode>:<cat_code>:<page>[:<sid>]' -> (mode, category, page, sid)."""
+    parts = (data or "").split(":")
+    if parts[0] != "ch" or len(parts) not in (4, 5):
+        return None
+    mode = parts[1] if parts[1] in CHANNEL_TAB_KEYS else "crawled"
+    try:
+        page = max(1, int(parts[3]))
+    except ValueError:
+        return None
+    return mode, category_from_code(parts[2]), page, parts[4] if len(parts) == 5 else ""
+
+
+def encode_channel_state(keyword: str = "") -> str:
+    return CHANNEL_STATE_PREFIX + json.dumps({"kw": keyword}, ensure_ascii=False)
+
+
+def decode_channel_state(stored: str | None) -> str | None:
+    """Return the stored keyword, or None if the session is missing/not a /channels state."""
+    if stored is None or not stored.startswith(CHANNEL_STATE_PREFIX):
+        return None
+    try:
+        obj = json.loads(stored[len(CHANNEL_STATE_PREFIX):])
+    except ValueError:
+        return None
+    return str(obj.get("kw", ""))
+
+
+def build_channels_keyboard(
+    mode: str,
+    category: str,
+    page: int,
+    pages: int,
+    sid: str = "",
+    category_counts: dict[str, int] | None = None,
+) -> InlineKeyboardMarkup:
+    def mark(text: str, active: bool) -> str:
+        return f"· {text} ·" if active else text
+
+    row_modes = [
+        InlineKeyboardButton(
+            text=mark(label, key == mode),
+            callback_data=encode_channels_cb(key, category, 1, sid),
+        )
+        for key, label in CHANNEL_TABS
+    ]
+    counts = category_counts or {}
+
+    def cat_btn(cat: str, label: str) -> InlineKeyboardButton:
+        if cat != ALL_CATEGORIES and cat in counts:
+            label = f"{label} {counts[cat]}"
+        return InlineKeyboardButton(text=mark(label, cat == category), callback_data=encode_channels_cb(mode, cat, 1, sid))
+
+    row_cats1 = [cat_btn(ALL_CATEGORIES, "全部分类"), cat_btn("技术", "技术"), cat_btn("新闻", "新闻")]
+    row_cats2 = [cat_btn("资源", "资源"), cat_btn("成人", "成人"), cat_btn("其他", "其他")]
+    rows = [row_modes, row_cats1, row_cats2]
+    custom = [
+        c for c in counts
+        if c not in CATEGORIES and c != ALL_CATEGORIES and len(c.encode()) <= MAX_CUSTOM_CATEGORY_BYTES
+    ]
+    if (
+        category not in CATEGORIES
+        and category != ALL_CATEGORIES
+        and category not in custom
+        and len(category.encode()) <= MAX_CUSTOM_CATEGORY_BYTES
+    ):
+        custom.append(category)
+    for i in range(0, min(len(custom), 8), 4):
+        rows.append([
+            InlineKeyboardButton(
+                text=mark(f"{truncate(c, 8)} {counts.get(c, 0)}", c == category),
+                callback_data=encode_channels_cb(mode, c, 1, sid),
+            )
+            for c in custom[i : i + 4]
+        ])
+    prev_cb = encode_channels_cb(mode, category, page - 1, sid) if page > 1 else "n"
+    next_cb = encode_channels_cb(mode, category, page + 1, sid) if page < pages else "n"
+    rows.append([
+        InlineKeyboardButton(text="⬅️ 上一页", callback_data=prev_cb),
+        InlineKeyboardButton(text=f"{page}/{pages}", callback_data="n"),
+        InlineKeyboardButton(text="下一页 ➡️", callback_data=next_cb),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def parse_tag_args(args: str | None) -> tuple[str | None, str]:
+    """Parse '/tag @channel <category>' -> (username, category)."""
+    tokens = (args or "").split()
+    if not tokens:
+        return None, ""
+    uname = extract_username(tokens[0])
+    return uname, normalize_category(" ".join(tokens[1:]))
+
+
 # ------------------------------------------------------------------ middleware
 
 class WhitelistMiddleware(BaseMiddleware):
@@ -294,6 +504,35 @@ class SearchBot:
             added = await self.db.add_channels(resp.discovered, source="web", max_channels=self.settings.max_channels)
         return format_web_results(query, resp.results, resp.engine, added, resp.error)
 
+    async def render_channels(
+        self,
+        mode: str,
+        page: int,
+        category: str = ALL_CATEGORIES,
+        keyword: str = "",
+        sid: str | None = None,
+        user_id: int = 0,
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        if mode not in CHANNEL_LIST_FILTERS:
+            mode = "crawled"
+        category = category or ALL_CATEGORIES
+        if keyword and sid is None:
+            sid = await self.db.create_session(user_id, encode_channel_state(keyword))
+        cat_filter = None if category == ALL_CATEGORIES else category
+        counts = await self.db.list_category_counts(mode, keyword=keyword)
+        total = sum(counts.values()) if cat_filter is None else counts.get(cat_filter, 0)
+        pages = total_pages(total, CHANNELS_PAGE_SIZE)
+        page = min(max(1, page), pages)
+        channels, total = await self.db.list_channels_page(
+            mode,
+            limit=CHANNELS_PAGE_SIZE,
+            offset=(page - 1) * CHANNELS_PAGE_SIZE,
+            keyword=keyword,
+            category=cat_filter,
+        )
+        text = format_channels(channels, total, page, pages, mode, category, keyword)
+        return text, build_channels_keyboard(mode, category, page, pages, sid or "", counts)
+
     # -------------------------------------------------- handlers
     def _register(self) -> None:
         r = self.router
@@ -310,11 +549,15 @@ class SearchBot:
                 await message.answer("用法：<code>/add @channel [权重]</code>，可一次添加多个频道")
                 return
             weight: float | None = None
+            category = ""
             try:
                 weight = float(args[-1])
                 args = args[:-1]
             except ValueError:
-                pass
+                # '/add @channel <分类>': a trailing non-channel token is treated as a manual category
+                if len(args) >= 2 and extract_username(args[-1]) is None:
+                    category = normalize_category(args[-1].lstrip("#"))
+                    args = args[:-1]
             if not args:
                 await message.answer("请提供频道用户名或链接。")
                 return
@@ -331,6 +574,9 @@ class SearchBot:
                     continue
                 await self.db.request_crawl(uname)
                 w = f"，权重 {weight}" if weight is not None else ""
+                if category:
+                    await self.db.set_channel_category(uname, category, manual=True)
+                    w += f"，分类 [{esc(category)}]"
                 lines.append(f"{'✅ 已添加' if is_new else '🔄 已存在，已重新排队'} @{esc(uname)}{w}")
             lines.append("\n⏳ 爬虫会优先抓取这些频道（通常几十秒内）。")
             await message.answer("\n".join(lines))
@@ -449,6 +695,36 @@ class SearchBot:
                 f"群监听：{'开启' if self.settings.group_listener_active else '关闭'}"
             )
 
+        @r.message(Command("tag"))
+        async def cmd_tag(message: Message, command: CommandObject) -> None:
+            usage = (
+                "用法：<code>/tag @channel 分类</code>\n分类可为 "
+                + " / ".join(CATEGORIES)
+                + "，也可以是自定义名称；用 <code>/tag @channel auto</code> 恢复自动分类"
+            )
+            uname, category = parse_tag_args(command.args)
+            if not uname or not category:
+                await message.answer(usage)
+                return
+            ch = await self.db.get_channel(uname)
+            if ch is None:
+                await self.db.add_channel(uname, source="seed")
+                await self.db.request_crawl(uname)
+            if category.lower() in ("auto", "自动"):
+                await self.db.set_channel_category(uname, ch.category if ch and ch.category else "其他", manual=False)
+                new_cat = await self.db.auto_classify_channel(uname)
+                await message.answer(f"🏷️ @{esc(uname)} 已恢复自动分类：[{esc(new_cat or '其他')}]")
+                return
+            await self.db.set_channel_category(uname, category, manual=True)
+            added = "（原本不在库中，已加入抓取队列）" if ch is None else ""
+            await message.answer(f"🏷️ @{esc(uname)} 分类已设为 [{esc(category)}]{added}")
+
+        @r.message(Command("channels"))
+        async def cmd_channels(message: Message, command: CommandObject) -> None:
+            mode, category, keyword = parse_channels_args(command.args)
+            text, kb = await self.render_channels(mode, 1, category, keyword, user_id=message.from_user.id)
+            await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
         @r.message(F.text & ~F.text.startswith("/"))
         async def on_text(message: Message) -> None:
             query = (message.text or "").strip()[:MAX_QUERY_LEN]
@@ -464,6 +740,9 @@ class SearchBot:
 
         @r.callback_query(F.data)
         async def on_callback(cb: CallbackQuery) -> None:
+            if (cb.data or "").startswith("ch:"):
+                await self.on_channels_callback(cb)
+                return
             parsed = decode_cb(cb.data or "")
             if parsed is None or parsed.action == "n":
                 await cb.answer()
@@ -495,6 +774,32 @@ class SearchBot:
             except SearchError as exc:
                 log.error("callback search failed: %s", exc)
                 await cb.answer("搜索服务暂时不可用", show_alert=True)
+
+    async def on_channels_callback(self, cb: CallbackQuery) -> None:
+        parsed = decode_channels_cb(cb.data or "")
+        if parsed is None:
+            await cb.answer()
+            return
+        mode, category, page, sid = parsed
+        if not isinstance(cb.message, Message):
+            await cb.answer()
+            return
+        keyword = ""
+        if sid:
+            stored = decode_channel_state(await self.db.get_session(sid))
+            if stored is None:
+                await cb.answer("列表已过期，请重新发送 /channels", show_alert=True)
+                return
+            keyword = stored
+        text, kb = await self.render_channels(
+            mode, page, category, keyword, sid=sid or None, user_id=cb.from_user.id
+        )
+        try:
+            await cb.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+        except Exception as exc:  # noqa: BLE001
+            if "message is not modified" not in str(exc):
+                raise
+        await cb.answer()
 
 
 async def main() -> None:

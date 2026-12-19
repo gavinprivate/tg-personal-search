@@ -12,6 +12,8 @@ from typing import Any
 
 import aiosqlite
 
+from app.classifier import classify_channel, normalize_category
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS channels (
     username        TEXT PRIMARY KEY,
@@ -27,7 +29,9 @@ CREATE TABLE IF NOT EXISTS channels (
     priority        INTEGER NOT NULL DEFAULT 0,
     backfilled      INTEGER NOT NULL DEFAULT 0,
     msg_count       INTEGER NOT NULL DEFAULT 0,
-    created_at      INTEGER NOT NULL
+    created_at      INTEGER NOT NULL,
+    category        TEXT NOT NULL DEFAULT '',
+    category_manual INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_channels_crawl ON channels(status, priority DESC, last_crawled_at);
 
@@ -58,6 +62,14 @@ CREATE TABLE IF NOT EXISTS search_sessions (
 
 VALID_STATUSES = {"active", "private", "banned", "error"}
 
+# /channels filter modes -> (WHERE clause, ORDER BY clause)
+CHANNEL_LIST_FILTERS: dict[str, tuple[str, str]] = {
+    "crawled": ("status='active' AND msg_count > 0", "msg_count DESC, subscribers DESC, username ASC"),
+    "queued": ("status='active' AND msg_count = 0", "source ASC, created_at ASC, username ASC"),
+    "banned": ("status='banned'", "username ASC"),
+    "all": ("1=1", "msg_count DESC, username ASC"),
+}
+
 
 def now_ts() -> int:
     return int(time.time())
@@ -79,6 +91,8 @@ class Channel:
     backfilled: int = 0
     msg_count: int = 0
     created_at: int = 0
+    category: str = ""
+    category_manual: int = 0
 
     @classmethod
     def from_row(cls, row: aiosqlite.Row) -> Channel:
@@ -106,7 +120,35 @@ class Database:
         await self._conn.execute("PRAGMA synchronous=NORMAL")
         await self._conn.executescript(SCHEMA)
         await self._conn.commit()
+        await self._migrate()
+        await self.backfill_categories()
         return self
+
+    async def _migrate(self) -> None:
+        """Add columns introduced after the initial schema to existing databases."""
+        cur = await self.conn.execute("PRAGMA table_info(channels)")
+        cols = {r["name"] for r in await cur.fetchall()}
+        if "category" not in cols:
+            await self.conn.execute("ALTER TABLE channels ADD COLUMN category TEXT NOT NULL DEFAULT ''")
+        if "category_manual" not in cols:
+            await self.conn.execute("ALTER TABLE channels ADD COLUMN category_manual INTEGER NOT NULL DEFAULT 0")
+        await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_channels_category ON channels(category)")
+        await self.conn.commit()
+
+    async def backfill_categories(self, reclassify: bool = False) -> int:
+        """Auto-classify channels without a category (or all non-manual ones if reclassify). Returns updated count."""
+        sql = "SELECT username, title, description FROM channels WHERE category_manual=0"
+        if not reclassify:
+            sql += " AND category=''"
+        cur = await self.conn.execute(sql)
+        rows = await cur.fetchall()
+        updates = [(classify_channel(r["username"], r["title"], r["description"]), r["username"]) for r in rows]
+        if updates:
+            await self.conn.executemany(
+                "UPDATE channels SET category=? WHERE username=? AND category_manual=0", updates
+            )
+            await self.conn.commit()
+        return len(updates)
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -151,8 +193,8 @@ class Database:
                 await self.conn.commit()
             return False
         await self.conn.execute(
-            "INSERT INTO channels(username, source, weight, priority, created_at) VALUES (?,?,?,?,?)",
-            (username, source, 1.0 if weight is None else weight, priority, now_ts()),
+            "INSERT INTO channels(username, source, weight, priority, created_at, category) VALUES (?,?,?,?,?,?)",
+            (username, source, 1.0 if weight is None else weight, priority, now_ts(), classify_channel(username)),
         )
         await self.conn.commit()
         return True
@@ -169,7 +211,8 @@ class Database:
             if await cur.fetchone():
                 continue
             await self.conn.execute(
-                "INSERT INTO channels(username, source, created_at) VALUES (?,?,?)", (u, source, now_ts())
+                "INSERT INTO channels(username, source, created_at, category) VALUES (?,?,?,?)",
+                (u, source, now_ts(), classify_channel(u)),
             )
             added.append(u)
             total += 1
@@ -189,6 +232,34 @@ class Database:
             (title, description, subscribers, username.lower()),
         )
         await self.conn.commit()
+        await self.auto_classify_channel(username)
+
+    async def set_channel_category(self, username: str, category: str, manual: bool = True) -> bool:
+        """Set a channel category. manual=True (e.g. /tag) protects it from auto-classification."""
+        category = normalize_category(category)
+        if not category:
+            return False
+        cur = await self.conn.execute(
+            "UPDATE channels SET category=?, category_manual=? WHERE username=?",
+            (category, 1 if manual else 0, username.lower().lstrip("@")),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def auto_classify_channel(self, username: str) -> str | None:
+        """Recompute category from username/title/description unless manually tagged. Returns category."""
+        ch = await self.get_channel(username)
+        if ch is None:
+            return None
+        if ch.category_manual:
+            return ch.category
+        category = classify_channel(ch.username, ch.title, ch.description)
+        if category != ch.category:
+            await self.conn.execute(
+                "UPDATE channels SET category=? WHERE username=? AND category_manual=0", (category, ch.username)
+            )
+            await self.conn.commit()
+        return category
 
     async def mark_crawled(
         self, username: str, last_msg_id: int | None = None, added_msgs: int = 0, backfilled: bool | None = None
@@ -284,6 +355,62 @@ class Database:
     async def list_channels(self, limit: int = 50) -> list[Channel]:
         cur = await self.conn.execute("SELECT * FROM channels ORDER BY weight DESC, subscribers DESC LIMIT ?", (limit,))
         return [Channel.from_row(r) for r in await cur.fetchall()]
+
+    async def list_channels_page(
+        self,
+        filter_mode: str = "crawled",
+        limit: int = 10,
+        offset: int = 0,
+        keyword: str = "",
+        category: str | None = None,
+    ) -> tuple[list[Channel], int]:
+        """Paginated channel listing for /channels. Returns (channels, total_matching).
+
+        filter_mode: crawled | queued | banned | all. Optional keyword matches username or title;
+        optional category restricts to channels.category (empty category counts as 其他).
+        """
+        if filter_mode not in CHANNEL_LIST_FILTERS:
+            filter_mode = "crawled"
+        _, order = CHANNEL_LIST_FILTERS[filter_mode]
+        where, params = self._mode_where(filter_mode, keyword)
+        if category:
+            where, params = self._apply_category(where, params, category)
+        cur = await self.conn.execute(f"SELECT COUNT(*) FROM channels WHERE {where}", params)
+        row = await cur.fetchone()
+        total = int(row[0]) if row else 0
+        cur = await self.conn.execute(
+            f"SELECT * FROM channels WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            [*params, max(1, limit), max(0, offset)],
+        )
+        return [Channel.from_row(r) for r in await cur.fetchall()], total
+
+    @staticmethod
+    def _apply_category(where: str, params: list[Any], category: str) -> tuple[str, list[Any]]:
+        if category == "其他":
+            return f"({where}) AND category IN ('', ?)", [*params, category]
+        return f"({where}) AND category=?", [*params, category]
+
+    def _mode_where(self, filter_mode: str, keyword: str = "") -> tuple[str, list[Any]]:
+        if filter_mode not in CHANNEL_LIST_FILTERS:
+            filter_mode = "crawled"
+        where, _ = CHANNEL_LIST_FILTERS[filter_mode]
+        params: list[Any] = []
+        keyword = (keyword or "").strip().lower().lstrip("@")
+        if keyword:
+            like = "%" + keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where = f"({where}) AND (username LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\')"
+            params += [like, like]
+        return where, params
+
+    async def list_category_counts(self, filter_mode: str = "crawled", keyword: str = "") -> dict[str, int]:
+        """Channel counts per category within a /channels filter mode."""
+        where, params = self._mode_where(filter_mode, keyword)
+        cur = await self.conn.execute(
+            f"SELECT CASE WHEN category='' THEN '其他' ELSE category END AS cat, COUNT(*) AS n "
+            f"FROM channels WHERE {where} GROUP BY cat ORDER BY n DESC, cat ASC",
+            params,
+        )
+        return {r["cat"]: int(r["n"]) for r in await cur.fetchall()}
 
     async def all_weights(self) -> dict[str, float]:
         cur = await self.conn.execute("SELECT username, weight FROM channels")
