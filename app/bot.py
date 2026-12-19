@@ -17,6 +17,7 @@ from typing import Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -770,25 +771,35 @@ class SearchBot:
                 except Exception as exc:
                     if "message is not modified" not in str(exc):
                         raise
-                await cb.answer()
+                await self._safe_answer(cb)
             except SearchError as exc:
                 log.error("callback search failed: %s", exc)
-                await cb.answer("搜索服务暂时不可用", show_alert=True)
+                await self._safe_answer(cb, "搜索服务暂时不可用", show_alert=True)
+
+    async def _safe_answer(self, cb: CallbackQuery, text: str | None = None, show_alert: bool = False) -> None:
+        try:
+            await cb.answer(text, show_alert=show_alert)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc).lower()
+            if "query is too old" in msg or "query id is invalid" in msg:
+                log.debug("Ignored expired callback query: %s", exc)
+                return
+            raise
 
     async def on_channels_callback(self, cb: CallbackQuery) -> None:
         parsed = decode_channels_cb(cb.data or "")
         if parsed is None:
-            await cb.answer()
+            await self._safe_answer(cb)
             return
         mode, category, page, sid = parsed
         if not isinstance(cb.message, Message):
-            await cb.answer()
+            await self._safe_answer(cb)
             return
         keyword = ""
         if sid:
             stored = decode_channel_state(await self.db.get_session(sid))
             if stored is None:
-                await cb.answer("列表已过期，请重新发送 /channels", show_alert=True)
+                await self._safe_answer(cb, "列表已过期，请重新发送 /channels", show_alert=True)
                 return
             keyword = stored
         text, kb = await self.render_channels(
@@ -799,7 +810,7 @@ class SearchBot:
         except Exception as exc:  # noqa: BLE001
             if "message is not modified" not in str(exc):
                 raise
-        await cb.answer()
+        await self._safe_answer(cb)
 
 
 async def main() -> None:
@@ -811,7 +822,8 @@ async def main() -> None:
         log.warning("ALLOWED_USER_IDS 为空：机器人不会响应任何人")
     app = SearchBot(settings)
     await app.setup()
-    bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    session = AiohttpSession(timeout=25)
+    bot = Bot(settings.bot_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     wl = WhitelistMiddleware(settings.allowed_user_ids)
     dp.message.middleware(wl)
@@ -820,7 +832,7 @@ async def main() -> None:
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         log.info("Bot started; whitelist=%s", settings.allowed_user_ids)
-        await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
+        await dp.start_polling(bot, polling_timeout=15, allowed_updates=["message", "callback_query"])
     finally:
         await app.close()
         await bot.session.close()
