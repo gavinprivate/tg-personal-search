@@ -33,7 +33,7 @@ def test_blocks_gambling_and_spam():
         "澳门威尼斯人 真人娱乐 首存送彩金",
         "专业博彩平台，注册即送",
         "USDT承兑 跑分车队 长期招人",
-        "同城约炮 裸聊 加我",
+        "社工库 查档 开房记录",
         "【官方】Casino bonus 100%",
     ]:
         res = f.check(text)
