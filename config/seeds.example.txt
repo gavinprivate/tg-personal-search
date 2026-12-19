@@ -1,0 +1,33 @@
+# 示例种子频道（可编辑 / 可删除 / 可替换成你自己常看的频道）
+# 每行一个：@用户名 或 t.me 链接，后面可选权重（默认 1.0，越大排名越靠前）
+# 如果你想完全使用自己的列表，可以复制本文件为 config/seeds.txt 再修改（seeds.txt 优先）。
+# 也可以在 Bot 里直接用 /add @channel 添加。
+# 以下均为公开的科技 / 开发 / 资讯 / 资源类频道，仅用于快速体验。
+
+# ---- Telegram 官方 / 资讯 ----
+telegram            1.0
+TelegramTips        1.0
+durov               1.0
+BotNews             1.0
+
+# ---- 开发 / 编程 ----
+github              1.2
+githubtrending      1.2
+golang              1.0
+javascript          1.0
+pythonl             1.0
+kubernetes_news     1.0
+frontendfront       1.0
+postgres            1.0
+linuxfoundation     1.0
+
+# ---- 科技 / 中文资讯 ----
+verge               1.0
+solidot             1.2
+sspai               1.2
+zaobaosg            1.0
+
+# ---- 资源 / 学习 / 工作 ----
+ebooks              1.0
+freecourse          1.0
+remotejobs          1.0

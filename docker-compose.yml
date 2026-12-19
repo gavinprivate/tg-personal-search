@@ -1,0 +1,64 @@
+services:
+  meilisearch:
+    image: getmeili/meilisearch:v1.60.2
+    container_name: tgsearch-meilisearch
+    restart: unless-stopped
+    environment:
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-change-me-to-a-long-random-master-key}
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+      MEILI_MAX_INDEXING_MEMORY: 512Mb
+    volumes:
+      - meili_data:/meili_data
+    # 仅容器内部访问，不暴露到宿主机公网
+    expose:
+      - "7700"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:7700/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    mem_limit: 768m
+
+  bot:
+    build: .
+    container_name: tgsearch-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MEILI_URL: http://meilisearch:7700
+      DATA_DIR: /data
+      CONFIG_DIR: /app/config
+    command: ["python", "-m", "app.bot"]
+    volumes:
+      - ./data:/data
+      - ./config:/app/config:ro
+    depends_on:
+      meilisearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys; sys.exit(0 if os.path.exists('/data/tgsearch.db') else 1)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+
+  crawler:
+    build: .
+    container_name: tgsearch-crawler
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MEILI_URL: http://meilisearch:7700
+      DATA_DIR: /data
+      CONFIG_DIR: /app/config
+    command: ["python", "-m", "app.crawler"]
+    volumes:
+      - ./data:/data
+      - ./config:/app/config:ro
+    depends_on:
+      meilisearch:
+        condition: service_healthy
+
+volumes:
+  meili_data:
